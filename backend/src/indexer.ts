@@ -917,7 +917,7 @@ export async function dispatchEvent(
       await handleResolved(escrowId, store, data, event);
       break;
     case "refunded":
-      await handleRefunded(store as unknown as DisputeLifecycleStores, data);
+      await handleRefunded(store as unknown as DisputeLifecycleStores, data, event);
       break;
     case "raised":
       await handleRaised(
@@ -1365,11 +1365,21 @@ export interface DisputeLifecycleStores {
     findUnique(args: {
       where: { escrowId: bigint };
       include?: unknown;
-    }): Promise<{ id: string; title?: string; client?: any; freelancer?: any } | null>;
+    }): Promise<{
+      id: string;
+      title?: string;
+      asset?: string;
+      client?: any;
+      freelancer?: any;
+      milestones?: any[];
+    } | null>;
     updateMany(args: {
       where: { escrowId: bigint };
       data: { status: JobStatus };
     }): Promise<unknown>;
+  };
+  milestone?: {
+    update(args: { where: { id: string }; data: Record<string, unknown> }): Promise<unknown>;
   };
   dispute: {
     upsert(args: {
@@ -1779,10 +1789,19 @@ export async function handleCancelled(
  * disputes for that escrow: status REFUNDED (not RESOLVED, which means a panel
  * ruled) with `resolvedAt` stamped. `reclaim_expired` runs from Active and so
  * matches no dispute — that is expected.
+ *
+ * Issue #485: the terminal refunds also settle every unreleased milestone on
+ * chain (`released_amount == amount`, `released == true`), but the mirror used
+ * to leave those rows PENDING, so they still looked payable. The handler now
+ * mirrors the settlement: each unreleased milestone is marked RELEASED with its
+ * full amount, and whatever the freelancer had already been paid is preserved in
+ * `preResolutionReleasedAmount` so accounting can tell a refund from a payment.
+ * Milestones that were already fully released are left untouched.
  */
 export async function handleRefunded(
   db: DisputeLifecycleStores,
   data: Record<string, unknown>,
+  event?: ContractEventLike,
 ): Promise<void> {
   const escrowId = asBigInt(data.escrow_id);
   if (escrowId === null) return;
@@ -1797,9 +1816,45 @@ export async function handleRefunded(
   try {
     const job = await db.job.findUnique({
       where: { escrowId },
-      include: { client: true, freelancer: true },
+      include: { client: true, freelancer: true, milestones: true },
     });
     if (job && job.title) await notifyEscrowRefunded(job as any);
+
+    // Mirror the on-chain milestone settlement for the terminal refund.
+    const milestones: any[] = Array.isArray((job as any)?.milestones)
+      ? (job as any).milestones
+      : [];
+    const milestoneModel = (db as any).milestone;
+    if (milestones.length > 0 && typeof milestoneModel?.update === "function") {
+      const decimals = ASSETS[String((job as any).asset ?? "").toUpperCase()]?.decimals ?? 7;
+      const refundedAt = new Date();
+      for (const milestone of milestones) {
+        if (milestone.status === "RELEASED") continue;
+        const priorReleased = String(milestone.releasedAmount ?? "0");
+        const priorBase = toBaseUnits(priorReleased, decimals);
+        const totalBase = toBaseUnits(String(milestone.amount ?? "0"), decimals);
+        // Nothing was outstanding: leave an already-settled row alone.
+        if (totalBase > 0n && priorBase >= totalBase) continue;
+        const nextEventIds =
+          event?.id && Array.isArray(milestone.releaseEventIds)
+            ? [...new Set([...milestone.releaseEventIds, event.id])]
+            : event?.id
+              ? [event.id]
+              : milestone.releaseEventIds;
+        await milestoneModel.update({
+          where: { id: milestone.id },
+          data: {
+            status: "RELEASED",
+            releasedAt: refundedAt,
+            releasedAmount: String(milestone.amount ?? "0"),
+            ...(priorBase > 0n
+              ? { preResolutionReleasedAmount: priorReleased }
+              : {}),
+            ...(nextEventIds ? { releaseEventIds: nextEventIds } : {}),
+          },
+        });
+      }
+    }
   } catch (notifyErr) {
     console.error("[notifications] Failed to send refund notification:", notifyErr);
   }
